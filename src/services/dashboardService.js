@@ -2675,7 +2675,9 @@ const getRealStockList = async (user, filters = {}) => {
     ukuran = "",
     page = 1,
     limit = 50,
+    countOnly = false,
   } = filters;
+  const isCountOnly = countOnly === true || countOnly === "true";
   let branchFilter = "";
   let params = [];
 
@@ -2743,6 +2745,39 @@ const getRealStockList = async (user, filters = {}) => {
       IFNULL(a.brg_warna,'')
     )) NOT LIKE ? `;
     params.push(`%${exclude.trim()}%`);
+  }
+
+  // Mode hitung saja: tidak perlu open_so / so_summary / otw_summary
+  if (isCountOnly) {
+    const countQuery = `
+      SELECT COUNT(*) AS total
+      FROM (
+        SELECT
+          SUM(CASE WHEN m.sumber='RAK' THEN (m.mst_stok_in-m.mst_stok_out) ELSE 0 END) AS stok_fisik,
+          SUM(CASE WHEN m.sumber='SO' THEN (m.mst_stok_in-m.mst_stok_out) ELSE 0 END) AS stok_pesanan
+        FROM (
+          SELECT mst_brg_kode, mst_ukuran, mst_stok_in, mst_stok_out, mst_cab, 'RAK' AS sumber
+          FROM tmasterstok WHERE mst_aktif='Y'
+          UNION ALL
+          SELECT mst_brg_kode, mst_ukuran, mst_stok_in, mst_stok_out, mst_cab, 'SO' AS sumber
+          FROM tmasterstokso WHERE mst_aktif='Y'
+        ) m
+        JOIN tbarangdc a ON a.brg_kode = m.mst_brg_kode
+        WHERE 1=1
+          ${branchFilter}
+          ${searchFilter}
+          ${ukuranFilter}
+          ${excludeFilter}
+          AND a.brg_aktif = 0
+          AND a.brg_logstok = 'Y'
+          AND a.brg_kode NOT LIKE 'JASA%'
+        GROUP BY m.mst_cab, a.brg_kode, m.mst_ukuran
+        HAVING (stok_fisik - stok_pesanan) < 0
+           AND (stok_fisik > 0 OR stok_pesanan > 0)
+      ) x
+    `;
+    const [countRows] = await pool.query(countQuery, params);
+    return { count: Number(countRows[0]?.total ?? 0) };
   }
 
   // 3. Setup Kalkulasi Offset untuk Pagination/Infinite Scroll
