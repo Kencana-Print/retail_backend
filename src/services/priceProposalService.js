@@ -198,11 +198,17 @@ const getSizeDetails = async (nomor) => {
         (s.phs_harga + IFNULL(t.tambahan, 0) + IFNULL(brd.bordir, 0) + IFNULL(dt.dtf, 0)) AS harga,
         IFNULL(
           NULLIF(TRIM(CONCAT(a.brg_jeniskaos, " ", a.brg_tipe, " ", a.brg_lengan, " ", a.brg_jeniskain, " ", a.brg_warna)), ""),
-          pbd.pbd_deskripsi
+          (
+            SELECT pbd.pbd_deskripsi
+            FROM tpengajuanharga_barang_draft pbd
+            WHERE pbd.pbd_nomor = s.phs_nomor
+              AND pbd.pbd_kode_barang_draft = s.phs_kode
+            ORDER BY pbd.pbd_id DESC
+            LIMIT 1
+          )
         ) AS nama
     FROM tpengajuanharga_size s
     LEFT JOIN tbarangdc a ON a.brg_kode = s.phs_kode
-    LEFT JOIN tpengajuanharga_barang_draft pbd ON pbd.pbd_kode_barang_draft = s.phs_kode
     LEFT JOIN (
       SELECT pht_nomor, SUM(pht_harga) AS tambahan
       FROM tpengajuanharga_tambahan
