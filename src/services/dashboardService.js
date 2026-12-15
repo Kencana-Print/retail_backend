@@ -1014,6 +1014,8 @@ const getStockPerCabang = async () => {
     SELECT
       IFNULL(r.mst_cab, 'UNKNOWN') AS kode_cabang,
       COALESCE(g.gdg_nama, IFNULL(r.mst_cab, '-')) AS nama_cabang,
+      SUM(r.stok) AS stokRak,
+      SUM(IFNULL(b.qty, 0)) AS stokDipesan,
       SUM(r.stok - IFNULL(b.qty, 0)) AS totalStock
     FROM rak r
     JOIN tbarangdc a ON a.brg_kode = r.mst_brg_kode
@@ -1024,7 +1026,12 @@ const getStockPerCabang = async () => {
     ORDER BY totalStock DESC;
   `;
   const [rows] = await pool.query(query);
-  return rows;
+  return rows.map((r) => ({
+    ...r,
+    stokRak: Number(r.stokRak || 0),
+    stokDipesan: Number(r.stokDipesan || 0),
+    totalStock: Number(r.totalStock || 0),
+  }));
 };
 
 const getItemSalesTrend = async (user, filters = {}) => {
