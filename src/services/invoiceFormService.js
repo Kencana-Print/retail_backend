@@ -985,9 +985,6 @@ const alokasiBarisSo = async (
         } else if (!lewatiLhk && !lhkSet.has(item.noSoDtf)) {
           siap = 0;
           alasan = "Belum LHK";
-        } else if (Number(item.sodScanned || 0) < qtySo) {
-          siap = 0;
-          alasan = "Belum ready (belum discan)";
         }
       }
     } else {
