@@ -1273,6 +1273,15 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       GROUP BY mst_brg_kode, mst_ukuran
     `);
 
+    // F2. Ambil seluruh PL open lintas cabang untuk mengurangi stok bebas KDC
+    const [plOpenAll] = await connection.query(`
+      SELECT pld.pld_kode AS kode, pld.pld_ukuran AS ukuran, SUM(pld.pld_jumlah) AS qty
+      FROM tpacking_list_hdr plh
+      JOIN tpacking_list_dtl pld ON pld.pld_nomor = plh.pl_nomor
+      WHERE plh.pl_status = 'O'
+      GROUP BY pld.pld_kode, pld.pld_ukuran
+    `);
+
     // G. Ambil atribut barang untuk pengelompokan & prioritas (P1/P2)
     const [jenisKainData] = await connection.query(`
       SELECT
@@ -1329,8 +1338,14 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
         Number(r.qty),
       ]),
     );
+    const mapPlOpenAll = new Map(
+      plOpenAll.map((r) => [makeKeyDc(r.kode, r.ukuran), Number(r.qty)]),
+    );
     const mapStokDc = new Map(
-      stokDc.map((r) => [makeKeyDc(r.kode, r.ukuran), Number(r.stok)]),
+      stokDc.map((r) => {
+        const key = makeKeyDc(r.kode, r.ukuran);
+        return [key, Number(r.stok) - (mapPlOpenAll.get(key) || 0)];
+      }),
     );
     const mapJenisKain = new Map(
       jenisKainData.map((r) => [
