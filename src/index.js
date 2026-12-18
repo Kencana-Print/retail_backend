@@ -384,6 +384,7 @@ app.get("/api/memos/stream/:filename", (req, res) => {
 
   if (!fs.existsSync(filePath)) {
     console.error(`[MEMO] File tidak ditemukan: ${filePath}`);
+    res.setHeader("Cache-Control", "no-store");
     return res.status(404).json({ message: "File memo tidak ditemukan." });
   }
 
