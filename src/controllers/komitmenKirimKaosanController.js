@@ -5,12 +5,14 @@ const adalahInputSalah = (error) => /tidak dikenal/i.test(error.message);
 
 const getBrowse = async (req, res) => {
   try {
-    const { tab, sub, startDate, endDate } = req.query;
+    const { tab, sub, startDate, endDate, page, limit } = req.query;
     const data = await komitmenKirimKaosanService.getBrowse({
       tab,
       sub,
       startDate,
       endDate,
+      page,
+      limit,
     });
     res.json({ success: true, data });
   } catch (error) {

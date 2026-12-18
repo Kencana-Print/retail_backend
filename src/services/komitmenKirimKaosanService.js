@@ -16,7 +16,7 @@ const SUB_VALID = [
   "BELUM_PLANNING",
   "PERLU_RESCHEDULE",
   "MONITORING_KONSELING",
-  "MONITORING_PRODUKSI",
+  "MONITORING_PLANNING",
   "SELESAI",
   "SO_LAMA",
 ];
@@ -42,12 +42,41 @@ const sabtuMinggu = (ymd) => {
 };
 
 // Status diturunkan dari tanggal + Qty Jadi, tidak disimpan.
+// Lewat tanggal planning tanpa reschedule tetap di PERLU_RESCHEDULE.
 const tentukanStatusKaosan = (r, hari) => {
   if (r.Closed || r.QtyJadi >= r.QtyPesan) return "SELESAI";
+  if (r.AlasanKonseling) return "KONSELING";
+  if (r.Lama) return "SO_LAMA";
   if (!r.TglPlanning) return "BELUM_PLANNING";
   if (r.TglReschedule) return r.TglReschedule < hari ? "KONSELING" : "BERJALAN";
-  if (r.TglPlanning >= hari) return "BERJALAN";
-  return hari <= sabtuMinggu(r.TglPlanning) ? "PERLU_RESCHEDULE" : "KONSELING";
+  return r.TglPlanning >= hari ? "BERJALAN" : "PERLU_RESCHEDULE";
+};
+
+const geserBulan = (ymd, n) => {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const target = new Date(Date.UTC(y, m - 1 + n, 1));
+  const lastDay = new Date(
+    Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  target.setUTCDate(Math.min(d, lastDay));
+  return target.toISOString().slice(0, 10);
+};
+
+// Sesuaikan 1:1 dengan helper di MANKSI (penjadwalanPpicService.js)
+const sqlCmoApproved = (alias, prefix) =>
+  `TRIM(IFNULL(${alias}.${prefix}_cmo, '')) <> '' AND ${alias}.${prefix}_cmo_tanggal IS NOT NULL AND ${alias}.${prefix}_cmo_tanggal <> '0000-00-00 00:00:00'`;
+
+const isSpkLama2025 = (r) =>
+  !!r.Lama && r.Sumber === "SPK" && String(r.TglSpk || "").startsWith("2025-");
+
+const isBypassKonseling = (r, hari) => {
+  if (isSpkLama2025(r) && r.SisaKurang >= 50) return "SPK_2025_SISA_BESAR";
+  if (
+    String(r.TglSpk || "").startsWith("2026-") &&
+    r.TglSpk < geserBulan(hari, -6)
+  )
+    return "SPK_2026_OVER_6_BULAN";
+  return null;
 };
 
 const PERIODE_OK = (s) =>
@@ -62,6 +91,8 @@ const ambilBaris = async ({
   denganLama = true,
   tglMulai = null,
   tglAkhir = null,
+  closedStart = null,
+  closedEnd = null,
 }) => {
   const isRetail = tab === "RETAIL" ? 1 : 0;
 
@@ -89,12 +120,14 @@ const ambilBaris = async ({
             COALESCE(so.so_nama, spkl.spk_nama, '') AS Nama,
             DATE_FORMAT(COALESCE(so.so_tanggal, spkl.spk_tanggal), '%Y-%m-%d') AS Tanggal,
             DATE_FORMAT(COALESCE(so.so_dateline, spkl.spk_dateline), '%Y-%m-%d') AS Dateline,
+            DATE_FORMAT(COALESCE(spkso.spk_tanggal, spkl.spk_tanggal), '%Y-%m-%d') AS TglSpk,
             COALESCE(so.so_jumlah, spkl.spk_jumlah, 0) AS QtyPesan,
             COALESCE(spkso.spk_nomor, spkl.spk_nomor) AS SpkRef,
             IFNULL(so.so_close, 0) AS SoClose,
-            DATE_FORMAT(COALESCE(spkso.spk_tanggal_closed, spkl.spk_tanggal_closed), '%Y-%m-%d') AS TglClosedSpk,
+            IFNULL(COALESCE(spkso.spk_close, spkl.spk_close), 0) AS SpkClose,
+            NULLIF(DATE_FORMAT(COALESCE(spkso.spk_tanggal_closed, spkl.spk_tanggal_closed), '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk,
             d.pjwd_rencana AS Rencana,
-            d.pjwd_qty_jadi_awal AS QtyJadiAwal,
+            IFNULL(d.pjwd_qty_jadi_awal, 0) AS QtyJadiAwal,
             DATE_FORMAT(COALESCE(d.pjwd_tgl_planning, d.pjwd_tgl_kesepakatan), '%Y-%m-%d') AS TglPlanning,
             DATE_FORMAT(d.pjwd_tgl_reschedule, '%Y-%m-%d') AS TglReschedule
      FROM kencanaprint.tpenjadwalan_ppic_dtl d
@@ -108,30 +141,56 @@ const ambilBaris = async ({
        AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
      WHERE h.pjw_cab = ? AND h.pjw_divisi = ?
        AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
-       AND (IF(IFNULL(COALESCE(so.so_invdc, spkl.spk_invdc), '') <> '', 1, 0)) = ?${sqlPeriode}`,
+       AND (IF(IFNULL(COALESCE(so.so_invdc, spkl.spk_invdc), '') <> '', 1, 0)) = ?
+       AND (
+         (so.so_nomor IS NOT NULL AND ${sqlCmoApproved("so", "so")})
+         OR (so.so_nomor IS NULL AND spkl.spk_nomor IS NOT NULL AND ${sqlCmoApproved("spkl", "spk")})
+       )${sqlPeriode}`,
     [KAOSAN_CAB, KAOSAN_DIVISI, isRetail, ...paramPeriode],
   );
 
   let soLama = [];
   let spkLama = [];
   if (denganLama) {
+    const filterClosedPeriode =
+      PERIODE_OK(closedStart) && PERIODE_OK(closedEnd);
+
     // 2) SO lama: belum ada di header mana pun, dateline sebelum header Kaosan dimulai
     [soLama] = await pool.query(
       `SELECT so.so_nomor AS Nomor, 'SO' AS Sumber, so.so_nama AS Nama,
               DATE_FORMAT(so.so_tanggal, '%Y-%m-%d') AS Tanggal,
               DATE_FORMAT(so.so_dateline, '%Y-%m-%d') AS Dateline,
+              DATE_FORMAT(spk.spk_tanggal, '%Y-%m-%d') AS TglSpk,
               so.so_jumlah AS QtyPesan, spk.spk_nomor AS SpkRef,
               IFNULL(so.so_close, 0) AS SoClose,
-              DATE_FORMAT(spk.spk_tanggal_closed, '%Y-%m-%d') AS TglClosedSpk
+              IFNULL(spk.spk_close, 0) AS SpkClose,
+              NULLIF(DATE_FORMAT(spk.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk
        FROM kencanaprint.tsalesorder so
        LEFT JOIN kencanaprint.tspk spk ON spk.spk_so_ref = CONVERT(so.so_nomor USING latin1)
        WHERE so.so_cab = ? AND so.so_divisi = ? AND so.so_aktif = 'Y'
-         AND IFNULL(so.so_close, 0) = 0
          AND so.so_dateline >= ? AND so.so_dateline < ?
          AND (IF(IFNULL(so.so_invdc, '') <> '', 1, 0)) = ?
+         AND (
+           (IFNULL(so.so_close, 0) = 0
+             AND IFNULL(spk.spk_close, 0) = 0
+             AND (spk.spk_tanggal_closed IS NULL OR spk.spk_tanggal_closed = '0000-00-00'))
+           ${
+             filterClosedPeriode
+               ? `OR (COALESCE(NULLIF(spk.spk_tanggal_closed, '0000-00-00'), so.so_dateline) BETWEEN ? AND ?)`
+               : ""
+           }
+         )
+         AND ${sqlCmoApproved("so", "so")}
          AND NOT EXISTS (
            SELECT 1 FROM kencanaprint.tpenjadwalan_ppic_dtl x WHERE x.pjwd_so_nomor = so.so_nomor)`,
-      [KAOSAN_CAB, KAOSAN_DIVISI, KAOSAN_LAMA_DARI, KAOSAN_MULAI, isRetail],
+      [
+        KAOSAN_CAB,
+        KAOSAN_DIVISI,
+        KAOSAN_LAMA_DARI,
+        KAOSAN_MULAI,
+        isRetail,
+        ...(filterClosedPeriode ? [closedStart, closedEnd] : []),
+      ],
     );
 
     // 3) SPK lama (tanpa SO, tanpa prefix "SPK-"): unit-nya SPK itu sendiri
@@ -139,18 +198,35 @@ const ambilBaris = async ({
       `SELECT p.spk_nomor AS Nomor, 'SPK' AS Sumber, p.spk_nama AS Nama,
               DATE_FORMAT(p.spk_tanggal, '%Y-%m-%d') AS Tanggal,
               DATE_FORMAT(p.spk_dateline, '%Y-%m-%d') AS Dateline,
-              p.spk_jumlah AS QtyPesan, p.spk_nomor AS SpkRef, 0 AS SoClose,
-              DATE_FORMAT(p.spk_tanggal_closed, '%Y-%m-%d') AS TglClosedSpk
+              DATE_FORMAT(p.spk_tanggal, '%Y-%m-%d') AS TglSpk,
+              p.spk_jumlah AS QtyPesan, p.spk_nomor AS SpkRef,
+              0 AS SoClose,
+              IFNULL(p.spk_close, 0) AS SpkClose,
+              NULLIF(DATE_FORMAT(p.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk
        FROM kencanaprint.tspk p
        WHERE LEFT(p.spk_nomor, 4) <> 'SPK-'
          AND EXISTS (SELECT 1 FROM kencanaprint.tspk_dc c WHERE c.spkd_nomor = p.spk_nomor)
          AND p.spk_dateline >= ? AND p.spk_dateline < ?
-         AND (p.spk_tanggal_closed IS NULL OR p.spk_tanggal_closed = '0000-00-00')
          AND (IF(IFNULL(p.spk_invdc, '') <> '', 1, 0)) = ?
+         AND (
+           (IFNULL(p.spk_close, 0) = 0
+             AND (p.spk_tanggal_closed IS NULL OR p.spk_tanggal_closed = '0000-00-00'))
+           ${
+             filterClosedPeriode
+               ? `OR (COALESCE(NULLIF(p.spk_tanggal_closed, '0000-00-00'), p.spk_dateline) BETWEEN ? AND ?)`
+               : ""
+           }
+         )
+         AND ${sqlCmoApproved("p", "spk")}
          AND NOT EXISTS (
            SELECT 1 FROM kencanaprint.tpenjadwalan_ppic_dtl x
            WHERE x.pjwd_so_nomor = CONVERT(p.spk_nomor USING utf8mb4))`,
-      [KAOSAN_LAMA_DARI, KAOSAN_MULAI, isRetail],
+      [
+        KAOSAN_LAMA_DARI,
+        KAOSAN_MULAI,
+        isRetail,
+        ...(filterClosedPeriode ? [closedStart, closedEnd] : []),
+      ],
     );
   }
 
@@ -179,10 +255,10 @@ const ambilBaris = async ({
     stbjRows.forEach((r) => (stbj[r.ref] = r));
   }
 
-  // 5) Snapshot konseling (bila sudah ada) + jumlah catatan
-  const nomorHdr = rows.filter((r) => !r.Lama).map((r) => r.Nomor);
+  // 5) Snapshot konseling (bila sudah ada) + jumlah catatan (ikut ambil r.Lama)
+  const nomorSemua = rows.map((r) => r.Nomor);
   const konseling = {};
-  if (nomorHdr.length) {
+  if (nomorSemua.length) {
     const [kRows] = await pool.query(
       `SELECT k.pkn_so_nomor AS nomor,
               DATE_FORMAT(k.pkn_tgl_masuk, '%Y-%m-%d') AS tglMasuk,
@@ -193,7 +269,7 @@ const ambilBaris = async ({
                WHERE c.pkc_pkn_id = k.pkn_id) AS jmlCatatan
        FROM kencanaprint.tpenjadwalan_ppic_konseling k
        WHERE k.pkn_so_nomor IN (?)`,
-      [nomorHdr],
+      [nomorSemua],
     );
     kRows.forEach((r) => (konseling[r.nomor] = r));
   }
@@ -204,7 +280,18 @@ const ambilBaris = async ({
     r.QtyPesan = Number(r.QtyPesan) || 0;
     r.QtyJadi = Number(j?.jadi) || 0;
     r.SisaKurang = Math.max(r.QtyPesan - r.QtyJadi, 0);
-    r.Closed = Number(r.SoClose) === 1 || !!r.TglClosedSpk;
+    r.Rencana = Number(r.Rencana) || 0;
+    r.QtyJadiAwal = Number(r.QtyJadiAwal) || 0;
+    r.QtySelesaiMinggu =
+      !r.Lama && r.Rencana > 0
+        ? Math.min(r.Rencana, Math.max(r.QtyJadi - r.QtyJadiAwal, 0))
+        : 0;
+    r.PersenCapaian =
+      !r.Lama && r.Rencana > 0
+        ? Math.round((r.QtySelesaiMinggu / r.Rencana) * 1000) / 10
+        : 0;
+    r.Closed =
+      Number(r.SoClose) === 1 || Number(r.SpkClose) === 1 || !!r.TglClosedSpk;
     r.StatusProgres =
       r.QtyJadi <= 0
         ? "BELUM_MULAI"
@@ -212,17 +299,30 @@ const ambilBaris = async ({
           ? "SELESAI"
           : "SEBAGIAN";
     delete r.SoClose;
-    if (r.Lama) {
-      r.Status = "SO_LAMA";
-      continue;
-    }
+    delete r.SpkClose;
+
+    const alasanBypass =
+      !r.Closed && r.QtyJadi < r.QtyPesan ? isBypassKonseling(r, hari) : null;
+    r.AlasanKonseling = alasanBypass;
+    r.BisaAjukanClose =
+      isSpkLama2025(r) &&
+      !r.Closed &&
+      r.QtyJadi < r.QtyPesan &&
+      r.SisaKurang < 50;
+
     r.Status = tentukanStatusKaosan(r, hari);
+    if (r.Status === "KONSELING" && !r.AlasanKonseling && r.TglReschedule) {
+      r.AlasanKonseling = "RESCHEDULE_LEWAT";
+    }
+
     const k = konseling[r.Nomor];
     r.AdaKonseling = !!k;
     if (r.Status === "KONSELING" || k) {
       const masuk =
         k?.tglMasuk ||
-        geserHari(r.TglReschedule || sabtuMinggu(r.TglPlanning), 1);
+        (r.TglReschedule && r.TglReschedule < hari && !alasanBypass
+          ? geserHari(r.TglReschedule, 1)
+          : hari);
       const akhir =
         k?.tglClose || (r.Status === "SELESAI" ? j?.tglTerakhir || hari : hari);
       r.Konseling = {
@@ -230,7 +330,9 @@ const ambilBaris = async ({
         QtyJadiMasuk: k ? Number(k.qtyJadi) : r.QtyJadi,
         UmurSoMasuk: k
           ? Number(k.umurSo)
-          : Math.max(selisihHari(r.Tanggal, masuk), 0),
+          : r.Tanggal
+            ? Math.max(selisihHari(r.Tanggal, masuk), 0)
+            : 0,
         UmurKonseling: Math.max(selisihHari(masuk, akhir), 0),
         Status:
           k?.status === "CLOSE"
@@ -377,29 +479,38 @@ const getBrowse = async ({
   sub = "SEMUA",
   startDate = null,
   endDate = null,
+  page = null,
+  limit = null,
 } = {}) => {
   const tabUp = String(tab).toUpperCase();
   if (!TAB_VALID.includes(tabUp)) throw new Error("Tab tidak dikenal.");
   if (!SUB_VALID.includes(sub)) throw new Error("Sub-tab tidak dikenal.");
   const hari = hariIniJakarta();
-  const rows = await ambilBaris({ tab: tabUp, hari });
+  const rows = await ambilBaris({
+    tab: tabUp,
+    hari,
+    closedStart: startDate,
+    closedEnd: endDate,
+  });
 
   // Sub-tab "kerja" tidak dibatasi periode agar pekerjaan minggu lalu
   // yang belum selesai tetap terlihat.
   const dalamPeriode = (r) =>
     (!startDate || r.PjwTgl1 >= startDate) &&
     (!endDate || r.PjwTgl1 <= endDate);
+  const dalamPeriodeSelesai = (r) => {
+    const tgl = r.Lama ? r.TglClosedSpk || r.Dateline : r.PjwTgl1;
+    return (!startDate || tgl >= startDate) && (!endDate || tgl <= endDate);
+  };
   const anggota = {
-    SEMUA: (r) => !r.Lama && dalamPeriode(r),
+    SEMUA: (r) => !r.Lama && !r.Closed && dalamPeriode(r),
     BELUM_PLANNING: (r) => !r.Lama && r.Status === "BELUM_PLANNING",
     PERLU_RESCHEDULE: (r) => !r.Lama && r.Status === "PERLU_RESCHEDULE",
-    MONITORING_KONSELING: (r) =>
-      !r.Lama && (r.Status === "KONSELING" || r.AdaKonseling),
-    MONITORING_PRODUKSI: (r) =>
+    MONITORING_KONSELING: (r) => r.Status === "KONSELING" || r.AdaKonseling,
+    MONITORING_PLANNING: (r) =>
       !r.Lama && (r.Status === "BERJALAN" || r.Status === "PERLU_RESCHEDULE"),
-    SELESAI: (r) => !r.Lama && r.Status === "SELESAI" && dalamPeriode(r),
-    SO_LAMA: (r) =>
-      r.Lama && r.Status === "SO_LAMA" && r.QtyJadi < r.QtyPesan && !r.Closed,
+    SELESAI: (r) => r.Status === "SELESAI" && dalamPeriodeSelesai(r),
+    SO_LAMA: (r) => r.Lama && r.Status === "SO_LAMA" && !r.Closed,
   };
 
   const counts = {};
@@ -413,9 +524,87 @@ const getBrowse = async ({
     String(a.Tanggal).localeCompare(String(b.Tanggal)) ||
     String(a.Nomor).localeCompare(String(b.Nomor));
 
-  const hasil = rows.filter(anggota[sub]).sort(urut);
+  const hasilSemua = rows.filter(anggota[sub]).sort(urut);
+
+  let hasil = hasilSemua;
+  let groups = [];
+  let totalGroups = 0;
+
+  if (sub === "MONITORING_PLANNING") {
+    // Total target & capaian per minggu dihitung dari semua baris planned di header tsb
+    // (termasuk yang sudah selesai/close) agar % minggu tidak turun saat SO rampung.
+    const rekapMinggu = new Map();
+    for (const r of rows) {
+      if (r.Lama || !r.PjwNomor || !r.TglPlanning) continue;
+      const g = rekapMinggu.get(r.PjwNomor) || {
+        totalRencana: 0,
+        totalSelesaiMinggu: 0,
+        totalQtyJadiAwal: 0,
+      };
+      g.totalRencana += r.Rencana;
+      g.totalSelesaiMinggu += r.QtySelesaiMinggu;
+      g.totalQtyJadiAwal += r.QtyJadiAwal;
+      rekapMinggu.set(r.PjwNomor, g);
+    }
+
+    const mapGroup = new Map();
+    for (const r of hasilSemua) {
+      if (!mapGroup.has(r.PjwNomor)) {
+        const rekap = rekapMinggu.get(r.PjwNomor) || {
+          totalRencana: 0,
+          totalSelesaiMinggu: 0,
+          totalQtyJadiAwal: 0,
+        };
+        mapGroup.set(r.PjwNomor, {
+          PjwNomor: r.PjwNomor,
+          PjwTgl1: r.PjwTgl1,
+          PjwTgl2: r.PjwTgl2,
+          JumlahItem: 0,
+          JumlahBerjalan: 0,
+          JumlahPerluReschedule: 0,
+          TotalPesan: 0,
+          TotalRencana: rekap.totalRencana,
+          TotalQtyJadiAwal: rekap.totalQtyJadiAwal,
+          TotalSelesaiMinggu: rekap.totalSelesaiMinggu,
+          TotalQtyJadi: 0,
+          TotalSisa: 0,
+          PersenCapaian:
+            rekap.totalRencana > 0
+              ? Math.round(
+                  (rekap.totalSelesaiMinggu / rekap.totalRencana) * 1000,
+                ) / 10
+              : 0,
+          Items: [],
+        });
+      }
+      const g = mapGroup.get(r.PjwNomor);
+      g.JumlahItem += 1;
+      if (r.Status === "BERJALAN") g.JumlahBerjalan += 1;
+      if (r.Status === "PERLU_RESCHEDULE") g.JumlahPerluReschedule += 1;
+      g.TotalPesan += r.QtyPesan;
+      g.TotalQtyJadi += r.QtyJadi;
+      g.TotalSisa += r.SisaKurang;
+      g.Items.push(r);
+    }
+
+    const semuaGroup = [...mapGroup.values()];
+    totalGroups = semuaGroup.length;
+    const p = Number(page);
+    const l = Number(limit);
+    groups = p > 0 && l > 0 ? semuaGroup.slice((p - 1) * l, p * l) : semuaGroup;
+    hasil = groups.flatMap((g) => g.Items);
+  }
+
   const pareto = tabUp === "DC" ? await tambahkanKolomDc(hasil, hari) : [];
-  return { Hari: hari, Counts: counts, Rows: hasil, Pareto: pareto };
+  return {
+    Hari: hari,
+    Counts: counts,
+    Pareto: pareto,
+    Rows: hasil,
+    ...(sub === "MONITORING_PLANNING"
+      ? { Groups: groups, TotalGroups: totalGroups }
+      : {}),
+  };
 };
 
 // Rekap Planning per Week (dashboard). Satuan = SO (SPK lama = SPK itu sendiri).
