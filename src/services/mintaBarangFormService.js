@@ -13,6 +13,9 @@ const WARNA_PARETO = new Set([
   "HITAM",
   "PUTIH",
   "MARUN",
+  "MAROON",
+  "NAVY",
+  "DONGKER",
   "NAVY/DONGKER",
   "MERAH CABE",
 ]);
@@ -43,8 +46,14 @@ const PARETO_TOP_N = 10;
 const normText = (v) =>
   String(v || "")
     .trim()
+    .replace(/\s+/g, " ")
     .toUpperCase();
-const normWarna = (v) => normText(v).replace(/^#/, "").trim();
+
+const normWarna = (v) =>
+  normText(v)
+    .replace(/^#/, "")
+    .replace(/\s*\/\s*/g, "/")
+    .trim();
 
 // Urut abjad: jenis kain > lengan > warna > ukuran > kode
 const compareAbjad = (a, b) =>
@@ -1062,21 +1071,30 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
         isExport: false,
       });
 
-      const sizeEntries = [];
+      const artikelTotals = paretoRows
+        .map((row) => ({
+          kode: row.KODE,
+          qty: SIZE_PARETO.reduce(
+            (sum, col) => sum + (Number(row[col]) || 0),
+            0,
+          ),
+        }))
+        .filter((a) => a.qty > 0)
+        .sort((a, b) => b.qty - a.qty)
+        .slice(0, PARETO_TOP_N);
+
+      const topKodeSet = new Set(artikelTotals.map((a) => a.kode));
+      const topEntries = [];
       paretoRows.forEach((row) => {
+        if (!topKodeSet.has(row.KODE)) return;
         SIZE_COLUMNS.forEach((col) => {
-          const qty = Number(row[col]) || 0;
-          if (qty > 0) {
-            sizeEntries.push({ kode: row.KODE, ukuran: col, qty });
+          if ((Number(row[col]) || 0) > 0) {
+            topEntries.push(`${row.KODE}|${col}`);
           }
         });
       });
-      sizeEntries.sort((a, b) => b.qty - a.qty);
-      const top10Sizes = sizeEntries.slice(0, 100);
 
-      paretoSetByCabang[cab] = new Set(
-        top10Sizes.map((e) => `${e.kode}|${e.ukuran}`),
-      );
+      paretoSetByCabang[cab] = new Set(topEntries);
     }
 
     connection = await pool.getConnection();
@@ -1255,9 +1273,14 @@ const generateAutomasiMintaBarang = async (user, options = {}) => {
       GROUP BY mst_brg_kode, mst_ukuran
     `);
 
-    // G. Ambil Jenis Kain per Kode Barang
+    // G. Ambil atribut barang untuk pengelompokan & prioritas (P1/P2)
     const [jenisKainData] = await connection.query(`
-      SELECT brg_kode AS kode, brg_jeniskain AS jeniskain
+      SELECT
+        brg_kode AS kode,
+        brg_jeniskain AS jeniskain,
+        brg_lengan AS lengan,
+        brg_tipe AS tipe,
+        brg_warna AS warna
       FROM tbarangdc
       WHERE brg_aktif = 0 AND brg_logstok = 'Y'
     `);
