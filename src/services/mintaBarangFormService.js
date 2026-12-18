@@ -54,6 +54,10 @@ const compareAbjad = (a, b) =>
   a.ukuran.localeCompare(b.ukuran) ||
   a.kode.localeCompare(b.kode);
 
+// Batas total qty per dokumen Minta Barang (berlaku semua cabang, termasuk KPR sejak 18 Des 2026;
+// SO KPR yang lebih besar dipecah ke beberapa dokumen atas SO yang sama).
+const MAKS_QTY_MINTA = 120;
+
 const getSudah = async (connection, soNomor, kode, ukuran, excludeMtNomor) => {
   const query = `
     SELECT IFNULL(SUM(mtd_jumlah), 0) AS total 
@@ -215,14 +219,20 @@ const getSoDetailsForGrid = async (soNomor, user) => {
           }
         : null;
 
+    // KPR: qty awal diisi dari sisa SO tetapi total satu dokumen dijaga <= batas,
+    // sisanya tinggal diminta lewat dokumen berikutnya atas SO yang sama.
+    let sisaRuang = MAKS_QTY_MINTA;
     const items = rows.map((r) => {
       const mino = isKpr
         ? r.qtyso - r.sudahminta
         : r.stokmax - (r.stok + r.sudahminta + r.sj);
+      const minoPositif = mino > 0 ? mino : 0;
+      const jumlah = isKpr ? Math.min(minoPositif, sisaRuang) : minoPositif;
+      if (isKpr) sisaRuang -= jumlah;
       return {
         ...r,
-        mino: mino > 0 ? mino : 0,
-        jumlah: mino > 0 ? mino : 0,
+        mino: minoPositif,
+        jumlah,
       };
     });
 
@@ -455,15 +465,27 @@ const save = async (data, user) => {
     0,
   );
 
-  // [LOGIKA BARU] Abaikan limit jika cabang user adalah KPR
-  if (user.cabang !== "KPR" && totalQty > 120) {
+  // Batas per dokumen. Dokumen KPR lama (dibuat saat KPR belum dibatasi) yang sudah
+  // lebih dari batas tetap boleh diubah selama totalnya tidak bertambah.
+  let batasQty = MAKS_QTY_MINTA;
+  if (user.cabang === "KPR" && !isNew) {
+    const [lamaQty] = await pool.query(
+      "SELECT IFNULL(SUM(mtd_jumlah), 0) AS total FROM tmintabarang_dtl WHERE mtd_nomor = ?",
+      [header.nomor],
+    );
+    batasQty = Math.max(MAKS_QTY_MINTA, Number(lamaQty[0].total));
+  }
+  if (totalQty > batasQty) {
     throw new Error(
-      `Gagal Simpan: Total permintaan (${totalQty}) melebihi batas maksimal 120 pcs.`,
+      user.cabang === "KPR"
+        ? `Gagal Simpan: Total permintaan (${totalQty}) melebihi batas maksimal ${MAKS_QTY_MINTA} pcs per dokumen. Sisa SO diminta di dokumen berikutnya.`
+        : `Gagal Simpan: Total permintaan (${totalQty}) melebihi batas maksimal ${MAKS_QTY_MINTA} pcs.`,
     );
   }
 
   // [KPR] Permintaan barang wajib menunjuk SO (dasar barang ready di Surat Pesanan)
   let soKpr = null;
+  let perluCekSoKpr = false;
   if (user.cabang === "KPR") {
     if (!isNew) {
       const [lama] = await pool.query(
@@ -488,18 +510,35 @@ const save = async (data, user) => {
           "Gagal Simpan: cabang KPR wajib memilih No. Pesanan (SO).",
         );
       }
-      soKpr = await getSoKprUntukMinta(pool, header.soNomor, user);
-      await validasiItemMintaKpr(
-        pool,
-        header.soNomor,
-        isNew ? "" : header.nomor,
-        items.filter((i) => i.kode && (Number(i.jumlah) || 0) > 0),
-      );
+      perluCekSoKpr = true;
     }
   }
 
   const connection = await pool.getConnection();
   await connection.beginTransaction();
+
+  // Cek SO + sisa qty dilakukan DI DALAM transaksi dengan mengunci baris SO, supaya dua
+  // simpanan bersamaan atas SO yang sama dicek berurutan (tidak sama-sama lolos).
+  // Pesan bisnis diteruskan apa adanya, tidak ditutup oleh catch umum di bawah.
+  if (perluCekSoKpr) {
+    try {
+      await connection.query(
+        "SELECT so_nomor FROM tso_hdr WHERE so_nomor = ? FOR UPDATE",
+        [header.soNomor],
+      );
+      soKpr = await getSoKprUntukMinta(connection, header.soNomor, user);
+      await validasiItemMintaKpr(
+        connection,
+        header.soNomor,
+        isNew ? "" : header.nomor,
+        items.filter((i) => i.kode && (Number(i.jumlah) || 0) > 0),
+      );
+    } catch (err) {
+      await connection.rollback();
+      connection.release();
+      throw err;
+    }
+  }
 
   try {
     let mtNomor = header.nomor;

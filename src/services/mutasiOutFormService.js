@@ -24,9 +24,19 @@ const getSudah = async (connection, soNomor, kode, ukuran, excludeMoNomor) => {
  * @description Mencari SO yang valid untuk diinput (form bantuan F1).
  */
 const searchSo = async (filters, user) => {
-  const { term, page = 1, itemsPerPage = 10 } = filters;
+  const { term, page = 1, itemsPerPage = 10, untukMinta } = filters;
   const searchTerm = `%${term}%`;
   const offset = (page - 1) * itemsPerPage;
+
+  // Form Minta Barang KPR: sembunyikan SO yang seluruh qty-nya sudah diminta
+  // (satu SO boleh dipecah ke beberapa dokumen minta barang).
+  const filterBelumHabisDiminta =
+    untukMinta === "Y" && user.cabang === "KPR"
+      ? `AND IFNULL((SELECT SUM(dd.sod_jumlah) FROM tso_dtl dd WHERE dd.sod_so_nomor = h.so_nomor), 0) >
+           IFNULL((SELECT SUM(md.mtd_jumlah) FROM tmintabarang_hdr mh
+                     JOIN tmintabarang_dtl md ON md.mtd_nomor = mh.mt_nomor
+                    WHERE mh.mt_so = h.so_nomor), 0)`
+      : "";
 
   const countQuery = `
     SELECT COUNT(*) as total FROM (
@@ -35,6 +45,7 @@ const searchSo = async (filters, user) => {
         LEFT JOIN tcustomer c ON c.cus_kode = h.so_cus_kode
         WHERE h.so_aktif = "Y" AND h.so_close = 0 AND so_cab = ?
             AND (h.so_nomor LIKE ? OR c.cus_nama LIKE ?)
+            ${filterBelumHabisDiminta}
             AND IFNULL((SELECT SUM(dd.invd_jumlah) FROM tinv_dtl dd JOIN tinv_hdr hh ON hh.inv_nomor = dd.invd_inv_nomor WHERE hh.inv_sts_pro=0 AND hh.inv_nomor_so = h.so_nomor), 0) < 
                 IFNULL((SELECT SUM(dd.sod_jumlah) FROM tso_dtl dd WHERE dd.sod_so_nomor = h.so_nomor), 0)
     ) x
@@ -58,6 +69,7 @@ const searchSo = async (filters, user) => {
         LEFT JOIN tcustomer c ON c.cus_kode = h.so_cus_kode
         WHERE h.so_aktif = "Y" AND h.so_close = 0 AND so_cab = ?
             AND (h.so_nomor LIKE ? OR c.cus_nama LIKE ?)
+            ${filterBelumHabisDiminta}
     ) x 
     WHERE x.qtyinv < x.qtyso
     ORDER BY x.Nomor DESC

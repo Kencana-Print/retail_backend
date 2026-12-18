@@ -62,6 +62,145 @@ const calculateMinDp = async (nomorSo) => {
   return percent * nominal;
 };
 
+// Cabang yang boleh menambah nomor invoice pada setoran yang sudah diposting Finance.
+const CABANG_BOLEH_TAMBAH_INVOICE_TERPOSTING = ["KPR"];
+
+const tambahInvoiceSetoranTerposting = async (
+  connection,
+  nomor,
+  items,
+  user,
+) => {
+  const [hdrRows] = await connection.query(
+    `SELECT sh_nomor, sh_cus_kode, sh_cab, sh_jenis, sh_ket, sh_nominal
+     FROM tsetor_hdr WHERE sh_nomor = ? FOR UPDATE`,
+    [nomor],
+  );
+  if (hdrRows.length === 0) throw new Error("Data Setoran tidak ditemukan.");
+  const setor = hdrRows[0];
+
+  if (
+    !CABANG_BOLEH_TAMBAH_INVOICE_TERPOSTING.includes(user.cabang) ||
+    setor.sh_cab !== user.cabang
+  ) {
+    throw new Error("Pembayaran ini sudah di-Posting oleh Finance.");
+  }
+
+  const [existing] = await connection.query(
+    `SELECT sd_inv, sd_bayar, sd_nourut FROM tsetor_dtl WHERE sd_sh_nomor = ?`,
+    [nomor],
+  );
+  const invoiceLama = new Set(existing.map((r) => r.sd_inv));
+  const totalLama = existing.reduce(
+    (sum, r) => sum + Number(r.sd_bayar || 0),
+    0,
+  );
+  const nourutMax = existing.reduce(
+    (max, r) => Math.max(max, Number(r.sd_nourut || 0)),
+    0,
+  );
+
+  const baru = (items || []).filter(
+    (i) => i.invoice && Number(i.bayar || 0) > 0 && !invoiceLama.has(i.invoice),
+  );
+  if (baru.length === 0) {
+    throw new Error(
+      "Tidak ada invoice baru yang ditambahkan. Isi nominal Bayar pada invoice baru.",
+    );
+  }
+  if (new Set(baru.map((i) => i.invoice)).size !== baru.length) {
+    throw new Error("Ada nomor invoice yang dobel di daftar.");
+  }
+
+  const totalBaru = baru.reduce((sum, i) => sum + Number(i.bayar), 0);
+  if (totalLama + totalBaru > Number(setor.sh_nominal)) {
+    const fmt = (n) => new Intl.NumberFormat("id-ID").format(n);
+    throw new Error(
+      `Total alokasi (Rp ${fmt(totalLama + totalBaru)}) melebihi nominal setoran (Rp ${fmt(setor.sh_nominal)}).`,
+    );
+  }
+
+  let uraian = "Pembayaran GIRO";
+  if (Number(setor.sh_jenis) === 0) uraian = "Pembayaran TUNAI";
+  else if (Number(setor.sh_jenis) === 1)
+    uraian = String(setor.sh_ket || "")
+      .toUpperCase()
+      .includes("PEMBAYARAN QRIS")
+      ? "Pembayaran QRIS"
+      : "Pembayaran TRANSFER";
+
+  const timestamp = format(new Date(), "yyyyMMddHHmmssSSS");
+  const idrec = `${user.cabang}SH${timestamp}`;
+  const detailValues = [];
+  const piutangValues = [];
+
+  for (let idx = 0; idx < baru.length; idx++) {
+    const item = baru[idx];
+    const bayar = Number(item.bayar);
+
+    if (!String(item.invoice).includes("INV")) {
+      throw new Error(
+        `${item.invoice}: pada setoran terposting hanya invoice (INV) yang bisa ditambahkan.`,
+      );
+    }
+
+    const [invRows] = await connection.query(
+      `SELECT h.ph_nomor,
+              (h.ph_nominal - IFNULL((SELECT SUM(d.pd_kredit) FROM tpiutang_dtl d WHERE d.pd_ph_nomor = h.ph_nomor), 0)) AS sisa
+       FROM tpiutang_hdr h
+       WHERE h.ph_inv_nomor = ? AND h.ph_cus_kode = ? AND h.ph_cab = ?
+       FOR UPDATE`,
+      [item.invoice, setor.sh_cus_kode, setor.sh_cab],
+    );
+    if (invRows.length === 0) {
+      throw new Error(
+        `Invoice ${item.invoice} tidak ditemukan untuk customer setoran ini.`,
+      );
+    }
+    if (bayar > Number(invRows[0].sisa)) {
+      throw new Error(
+        `Bayar invoice ${item.invoice} melebihi sisa piutang (Rp ${new Intl.NumberFormat("id-ID").format(invRows[0].sisa)}).`,
+      );
+    }
+
+    const tglBayar = item.tglBayar || format(new Date(), "yyyy-MM-dd");
+    const angsurId = `${user.cabang}SD${timestamp}${idx}`;
+
+    detailValues.push([
+      idrec,
+      nomor,
+      tglBayar,
+      item.invoice,
+      bayar,
+      item.keterangan || "",
+      angsurId,
+      nourutMax + idx + 1,
+    ]);
+    piutangValues.push([
+      invRows[0].ph_nomor,
+      tglBayar,
+      uraian,
+      bayar,
+      nomor,
+      angsurId,
+      "N",
+    ]);
+  }
+
+  await connection.query(
+    `INSERT INTO tsetor_dtl (sd_idrec, sd_sh_nomor, sd_tanggal, sd_inv, sd_bayar, sd_ket, sd_angsur, sd_nourut) VALUES ?;`,
+    [detailValues],
+  );
+  await connection.query(
+    `INSERT INTO tpiutang_dtl (pd_ph_nomor, pd_tanggal, pd_uraian, pd_kredit, pd_ket, pd_sd_angsur, pd_bk) VALUES ?;`,
+    [piutangValues],
+  );
+  await connection.query(
+    `UPDATE tsetor_hdr SET user_modified = ?, date_modified = NOW() WHERE sh_nomor = ?`,
+    [user.kode, nomor],
+  );
+};
+
 const saveData = async (payload, user) => {
   const { header, items, isNew } = payload;
 
@@ -78,6 +217,27 @@ const saveData = async (payload, user) => {
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
+
+    // Setoran yang sudah diposting Finance: jalur terbatas (tambah invoice saja).
+    if (!isNew) {
+      const [postedRows] = await connection.query(
+        `SELECT COUNT(*) AS jml FROM finance.tjurnal WHERE jur_nomor = ?`,
+        [header.nomor],
+      );
+      if (Number(postedRows[0].jml) > 0) {
+        await tambahInvoiceSetoranTerposting(
+          connection,
+          header.nomor,
+          items,
+          user,
+        );
+        await connection.commit();
+        return {
+          message: `Invoice berhasil ditambahkan ke setoran ${header.nomor}.`,
+          nomor: header.nomor,
+        };
+      }
+    }
 
     // =========================================================
     // [BARU] AMBIL SESI KASIR AKTIF
