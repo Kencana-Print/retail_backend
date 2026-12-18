@@ -2656,6 +2656,32 @@ const saveData = async (payload, user) => {
 
       if (detailValues.length > 0) {
         await connection.query(detailSql, [detailValues]);
+        // Kode barang PESANAN dari Pengajuan Harga otomatis PASIF kalau sudah
+        // ada invoice final dan tidak ada sisa qty SO yang belum diinvoice.
+        const kodeUntukDicek = [
+          ...new Set(validItems.map((i) => i.kode).filter(Boolean)),
+        ];
+        if (kodeUntukDicek.length > 0) {
+          await connection.query(
+            `UPDATE tbarangdc b
+              SET b.brg_aktif = 1
+            WHERE b.brg_kode IN (?) AND b.brg_ktgp = 'PESANAN' AND b.brg_aktif = 0
+              AND EXISTS (SELECT 1 FROM tpengajuanharga p WHERE p.ph_kode_barang_draft = b.brg_kode)
+              AND (SELECT COUNT(DISTINCT p.ph_nomor) FROM tpengajuanharga p WHERE p.ph_kode_barang_draft = b.brg_kode) = 1
+              AND EXISTS (SELECT 1 FROM tinv_dtl d JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
+                           WHERE d.invd_kode = b.brg_kode AND h.inv_sts_pro = 0)
+              AND NOT EXISTS (
+                SELECT 1 FROM tso_dtl s JOIN tso_hdr o ON o.so_nomor = s.sod_so_nomor
+                 WHERE s.sod_kode = b.brg_kode AND o.so_aktif = 'Y' AND o.so_close = 0
+                 GROUP BY s.sod_so_nomor, s.sod_kode, s.sod_ukuran
+                HAVING SUM(s.sod_jumlah) > IFNULL((
+                         SELECT SUM(d.invd_jumlah)
+                           FROM tinv_dtl d JOIN tinv_hdr h ON h.inv_nomor = d.invd_inv_nomor
+                          WHERE h.inv_nomor_so = s.sod_so_nomor AND h.inv_sts_pro = 0
+                            AND d.invd_kode = s.sod_kode AND d.invd_ukuran = s.sod_ukuran), 0))`,
+            [kodeUntukDicek],
+          );
+        }
       }
 
       if (soldSerials.length > 0) {
