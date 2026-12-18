@@ -129,7 +129,9 @@ const ambilBaris = async ({
             d.pjwd_rencana AS Rencana,
             IFNULL(d.pjwd_qty_jadi_awal, 0) AS QtyJadiAwal,
             DATE_FORMAT(COALESCE(d.pjwd_tgl_planning, d.pjwd_tgl_kesepakatan), '%Y-%m-%d') AS TglPlanning,
-            DATE_FORMAT(d.pjwd_tgl_reschedule, '%Y-%m-%d') AS TglReschedule
+            DATE_FORMAT(d.pjwd_tgl_reschedule, '%Y-%m-%d') AS TglReschedule,
+            NULLIF(LEFT(TRIM(COALESCE(so.so_invdc, spkl.spk_invdc)), 3), '') AS AsalStoreKode,
+            g.gdg_nama AS AsalStoreNama
      FROM kencanaprint.tpenjadwalan_ppic_dtl d
      INNER JOIN kencanaprint.tpenjadwalan_ppic_hdr h ON h.pjw_nomor = d.pjwd_pjw_nomor
      LEFT JOIN kencanaprint.tsalesorder so ON so.so_nomor = d.pjwd_so_nomor
@@ -139,6 +141,8 @@ const ambilBaris = async ({
      LEFT JOIN kencanaprint.tspk spkl
        ON so.so_nomor IS NULL
        AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
+     LEFT JOIN tgudang g
+       ON g.gdg_kode = NULLIF(LEFT(TRIM(COALESCE(so.so_invdc, spkl.spk_invdc)), 3), '')
      WHERE h.pjw_cab = ? AND h.pjw_divisi = ?
        AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
        AND (IF(IFNULL(COALESCE(so.so_invdc, spkl.spk_invdc), '') <> '', 1, 0)) = ?
@@ -164,9 +168,13 @@ const ambilBaris = async ({
               so.so_jumlah AS QtyPesan, spk.spk_nomor AS SpkRef,
               IFNULL(so.so_close, 0) AS SoClose,
               IFNULL(spk.spk_close, 0) AS SpkClose,
-              NULLIF(DATE_FORMAT(spk.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk
+              NULLIF(DATE_FORMAT(spk.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk,
+              NULLIF(LEFT(TRIM(so.so_invdc), 3), '') AS AsalStoreKode,
+              g.gdg_nama AS AsalStoreNama
        FROM kencanaprint.tsalesorder so
        LEFT JOIN kencanaprint.tspk spk ON spk.spk_so_ref = CONVERT(so.so_nomor USING latin1)
+       LEFT JOIN tgudang g
+         ON g.gdg_kode = NULLIF(LEFT(TRIM(so.so_invdc), 3), '')
        WHERE so.so_cab = ? AND so.so_divisi = ? AND so.so_aktif = 'Y'
          AND so.so_dateline >= ? AND so.so_dateline < ?
          AND (IF(IFNULL(so.so_invdc, '') <> '', 1, 0)) = ?
@@ -202,8 +210,12 @@ const ambilBaris = async ({
               p.spk_jumlah AS QtyPesan, p.spk_nomor AS SpkRef,
               0 AS SoClose,
               IFNULL(p.spk_close, 0) AS SpkClose,
-              NULLIF(DATE_FORMAT(p.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk
+              NULLIF(DATE_FORMAT(p.spk_tanggal_closed, '%Y-%m-%d'), '0000-00-00') AS TglClosedSpk,
+              NULLIF(LEFT(TRIM(p.spk_invdc), 3), '') AS AsalStoreKode,
+              g.gdg_nama AS AsalStoreNama
        FROM kencanaprint.tspk p
+       LEFT JOIN tgudang g
+         ON g.gdg_kode = NULLIF(LEFT(TRIM(p.spk_invdc), 3), '')
        WHERE LEFT(p.spk_nomor, 4) <> 'SPK-'
          AND EXISTS (SELECT 1 FROM kencanaprint.tspk_dc c WHERE c.spkd_nomor = p.spk_nomor)
          AND p.spk_dateline >= ? AND p.spk_dateline < ?
