@@ -23,8 +23,13 @@ const uploadMemo = async (title, tempPath, filename, user) => {
 
   const finalPath = path.join(MEMO_DIR, filename);
 
-  // Pindahkan file dari temp ke public/memos
-  fs.renameSync(tempPath, finalPath);
+  try {
+    fs.renameSync(tempPath, finalPath);
+  } catch (e) {
+    if (e.code !== "EXDEV") throw e;
+    fs.copyFileSync(tempPath, finalPath);
+    fs.unlinkSync(tempPath);
+  }
 
   const [result] = await pool.query(
     "INSERT INTO tmemo_internal (mi_judul, mi_filename, mi_user_upload) VALUES (?, ?, ?)",
