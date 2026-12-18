@@ -248,7 +248,7 @@ const allowedOrigins = [
   "https://ktg.kaosanofficial.com",
 ];
 const imageFolderPath = path.join(__dirname, "public", "images");
-const memoFolderPath = path.join(__dirname, "../public/memos");
+const memoFolderPath = require("./services/memoInternalService").MEMO_DIR;
 const requiredDirs = [
   path.join(__dirname, "temp"),
   path.join(__dirname, "public"),
@@ -377,33 +377,21 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- [PERBAIKAN] Endpoint Khusus untuk Stream PDF (Versi Debug) ---
+// Stream PDF memo (dipakai pdf.js di dialog Memo Internal)
 app.get("/api/memos/stream/:filename", (req, res) => {
-  // 1. Decode URL (Jaga-jaga kalau ada spasi berubah jadi %20 dll)
-  const filename = decodeURIComponent(req.params.filename);
-  const safeFilename = path.basename(filename);
-
-  // 2. Gabungkan path
+  const safeFilename = path.basename(req.params.filename);
   const filePath = path.join(memoFolderPath, safeFilename);
 
-  console.log(`[DEBUG API MEMO] Request streaming PDF: ${safeFilename}`);
-  console.log(`[DEBUG API MEMO] Mencari di: ${filePath}`);
-
-  // Cek apakah file ada secara fisik
-  if (fs.existsSync(filePath)) {
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", "inline; filename=" + safeFilename);
-    const fileStream = fs.createReadStream(filePath);
-    fileStream.pipe(res);
-  } else {
-    // 3. JADIKAN NODE.JS CEPU! Tampilkan path yang dicari ke layar
-    console.error(`[ERROR API MEMO] File tidak ditemukan di: ${filePath}`);
-    res.status(404).json({
-      success: false,
-      message: "File PDF tidak ditemukan secara fisik di server.",
-      path_yang_dicari_server: filePath, // <--- INI KUNCI JAWABANNYA
-    });
+  if (!fs.existsSync(filePath)) {
+    console.error(`[MEMO] File tidak ditemukan: ${filePath}`);
+    return res.status(404).json({ message: "File memo tidak ditemukan." });
   }
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="${safeFilename}"`);
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", () => res.destroy());
+  stream.pipe(res);
 });
 // cron.schedule(
 //   "5 0 * * *",
