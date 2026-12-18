@@ -36,6 +36,53 @@ const REGULER_STORE_LIST = [
 
 const EXCLUDED_KODES_VIRTUAL_CABANG = ["2600050", "2600019"];
 
+// Item buffer 1 bulan penuh (selain ini tetap * 0.5 sesuai aturan lama)
+const FULL_MONTH_KAOS_WARNA = [
+  "HITAM",
+  "PUTIH",
+  "NAVY",
+  "DONGKER",
+  "NAVY/DONGKER",
+  "MARUN",
+  "MAROON",
+  "MERAH CABE",
+];
+const FULL_MONTH_POLO_WARNA = ["HITAM", "PUTIH"];
+
+const normalisasiSpasi = (s) =>
+  String(s || "")
+    .toUpperCase()
+    .replace(/\s+/g, " ")
+    .trim();
+
+const isFullMonthBufferItem = (row) => {
+  const jeniskaos = normalisasiSpasi(row.jeniskaos);
+  const tipe = normalisasiSpasi(row.tipe);
+  const lengan = normalisasiSpasi(row.lengan);
+  const jeniskain = normalisasiSpasi(row.jeniskain);
+  const warna = normalisasiSpasi(row.warna).replace(/\s*\/\s*/g, "/");
+
+  // 1) 5 warna pareto Combed 24s (panjang & pendek, dewasa & anak)
+  const isCombed24s = jeniskain.includes("COMBED 24S");
+  const isPendekAtauPanjang =
+    lengan.includes("PENDEK") || lengan.includes("PANJANG");
+  if (
+    isCombed24s &&
+    isPendekAtauPanjang &&
+    FULL_MONTH_KAOS_WARNA.includes(warna)
+  ) {
+    return true;
+  }
+
+  // 2) Polo Lacos CVC warna Hitam & Putih
+  const isPoloLacosCvc =
+    jeniskain.includes("CVC") &&
+    (jeniskaos.includes("POLO") ||
+      tipe.includes("POLO") ||
+      jeniskain.includes("LACOS"));
+  return isPoloLacosCvc && FULL_MONTH_POLO_WARNA.includes(warna);
+};
+
 const isReszoKode = (kode) => /^\d+$/.test(kode);
 
 const getBufferValue = (ukuran, kategoriSales) => {
@@ -268,6 +315,11 @@ const getEligibleSkus = async (cabang, requireStock, excludeKodes = []) => {
     `
     SELECT 
       b.brgd_kode AS kode,
+      a.brg_jeniskaos AS jeniskaos,
+      a.brg_tipe AS tipe,
+      a.brg_lengan AS lengan,
+      a.brg_jeniskain AS jeniskain,
+      a.brg_warna AS warna,
       TRIM(REGEXP_REPLACE(
         CONCAT(a.brg_jeniskaos,' ',a.brg_tipe,' ',a.brg_lengan,' ',a.brg_jeniskain,' ',a.brg_warna),
         '\\\\s+', ' '
@@ -388,7 +440,8 @@ const getPreviewData = async (cabang, options = {}) => {
       bufferValue = getBufferValue(row.ukuran, salesKategori);
     }
 
-    if (bufferValue !== 5) {
+    const isFullMonth = isFullMonthBufferItem(row);
+    if (!isFullMonth && bufferValue !== 5) {
       bufferValue = Math.round(bufferValue * 0.5);
     }
 
@@ -425,6 +478,7 @@ const getPreviewData = async (cabang, options = {}) => {
       max: bufferValue * 2,
       rop: Math.round(bufferValue * 0.7),
       real_stok: row.real_stok,
+      is_full_month: isFullMonth,
     };
   });
 
@@ -851,8 +905,9 @@ const getPreviewDataNewStore = async () => {
     const isTopPareto = top10GlobalSet.has(row.kode);
     const salesKategori = isTopPareto ? "large" : "small";
 
+    const isFullMonth = isFullMonthBufferItem(row);
     let bufferValue = getBufferValue(row.ukuran, salesKategori);
-    if (bufferValue !== 5) {
+    if (!isFullMonth && bufferValue !== 5) {
       bufferValue = Math.round(bufferValue * 0.5);
     }
 
@@ -1167,6 +1222,12 @@ const generateMonthlyLog = async () => {
             item.max,
             now,
           ]);
+
+          await connection.query(
+            `DELETE FROM tbuffer_log_toko WHERE log_periode = ? AND log_cabang = ?`,
+            [periode, cabang],
+          );
+
           await connection.query(
             `INSERT INTO tbuffer_log_toko (log_periode, log_cabang, log_kode, log_ukuran, log_min, log_max, created_at)
              VALUES ?`,
@@ -1267,6 +1328,12 @@ const generateMonthlyLog = async () => {
           item.max,
           now,
         ]);
+
+        await connection.query(
+          `DELETE FROM tbuffer_log_kdc WHERE log_periode = ?`,
+          [periode],
+        );
+
         await connection.query(
           `INSERT INTO tbuffer_log_kdc (log_periode, log_kode, log_ukuran, log_mindc, log_maxdc, created_at) VALUES ?`,
           [logKdcValues],
