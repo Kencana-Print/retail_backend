@@ -7,13 +7,31 @@ const {
 } = require("../middleware/authMiddleware");
 const upload = require("../middleware/uploadMiddleware");
 
-const MENU_ID = "26";
+const MENU_ID = "256"; // Admin Katalog (/gudang-dc/master-data/admin-katalog)
 
-router.get("/list", verifyToken, katalogController.getKatalogList);
+// Error multer (file kebesaran, tipe salah) dijawab JSON 400 agar pesannya terbaca di frontend
+const uploadSingle = (req, res, next) => {
+  upload.single("image")(req, res, (err) => {
+    if (!err) return next();
+    const message =
+      err.code === "LIMIT_FILE_SIZE"
+        ? "Ukuran file melebihi 2 MB."
+        : err.message;
+    return res.status(400).json({ message });
+  });
+};
+
+router.get(
+  "/list",
+  verifyToken,
+  checkPermission(MENU_ID, "view"),
+  katalogController.getKatalogList,
+);
 
 router.get(
   "/gallery/:kodeBarang",
   verifyToken,
+  checkPermission(MENU_ID, "view"),
   katalogController.getGalleryByKode,
 );
 
@@ -22,7 +40,7 @@ router.post(
   "/upload/:kodeBarang",
   verifyToken,
   checkPermission(MENU_ID, "edit"),
-  upload.single("image"),
+  uploadSingle,
   katalogController.uploadGambarProduk,
 );
 

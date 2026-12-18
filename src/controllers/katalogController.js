@@ -16,7 +16,7 @@ const getKatalogList = async (req, res) => {
           (SELECT img_url FROM tbarangdc_images WHERE img_brg_kode = b.brg_kode ORDER BY img_index ASC LIMIT 1),
           b.brg_gambar_url
         ) AS gambar_url,
-        
+        (SELECT COUNT(*) FROM tbarangdc_images WHERE img_brg_kode = b.brg_kode) AS jumlah_gambar,
         IFNULL(b.brg_urutan_tampil, 9999) AS urutan
       FROM tbarangdc b
       WHERE b.brg_aktif = 0 AND b.brg_logstok = 'Y'
