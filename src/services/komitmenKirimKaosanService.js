@@ -153,6 +153,81 @@ const ambilBaris = async ({
     [KAOSAN_CAB, KAOSAN_DIVISI, isRetail, ...paramPeriode],
   );
 
+  // 1b) Baris riwayat yang di-reschedule keluar dari periode asal
+  const filterPeriodeAsal = [];
+  const paramPeriodeAsal = [];
+  if (tglMulai) {
+    filterPeriodeAsal.push("ha.pjw_tgl1 >= ?");
+    paramPeriodeAsal.push(tglMulai);
+  }
+  if (tglAkhir) {
+    filterPeriodeAsal.push("ha.pjw_tgl1 <= ?");
+    paramPeriodeAsal.push(tglAkhir);
+  }
+  const sqlPeriodeAsal = filterPeriodeAsal.length
+    ? ` AND ${filterPeriodeAsal.join(" AND ")}`
+    : "";
+
+  const [reschKeluar] = await pool.query(
+    `SELECT d.pjwd_id AS PjwdId,
+            l.kes_header_asal AS PjwNomor,
+            DATE_FORMAT(ha.pjw_tgl1, '%Y-%m-%d') AS PjwTgl1,
+            DATE_FORMAT(ha.pjw_tgl2, '%Y-%m-%d') AS PjwTgl2,
+            l.kes_header_tujuan AS HeaderTujuan,
+            DATE_FORMAT(ht.pjw_tgl1, '%Y-%m-%d') AS PjwTgl1Tujuan,
+            DATE_FORMAT(ht.pjw_tgl2, '%Y-%m-%d') AS PjwTgl2Tujuan,
+            l.kes_alasan AS AlasanReschedule,
+            d.pjwd_so_nomor AS Nomor,
+            IF(so.so_nomor IS NOT NULL, 'SO', 'SPK') AS Sumber,
+            COALESCE(so.so_nama, spkl.spk_nama, '') AS Nama,
+            DATE_FORMAT(COALESCE(so.so_tanggal, spkl.spk_tanggal), '%Y-%m-%d') AS Tanggal,
+            DATE_FORMAT(COALESCE(so.so_dateline, spkl.spk_dateline), '%Y-%m-%d') AS Dateline,
+            DATE_FORMAT(COALESCE(spkso.spk_tanggal, spkl.spk_tanggal), '%Y-%m-%d') AS TglSpk,
+            COALESCE(so.so_jumlah, spkl.spk_jumlah, 0) AS QtyPesan,
+            COALESCE(spkso.spk_nomor, spkl.spk_nomor) AS SpkRef,
+            0 AS SoClose,
+            0 AS SpkClose,
+            NULL AS TglClosedSpk,
+            COALESCE(l.kes_rencana, 0) AS Rencana,
+            COALESCE(l.kes_qty_jadi_awal, 0) AS QtyJadiAwal,
+            COALESCE(l.kes_qty_jadi, 0) AS QtyJadiSnapshot,
+            DATE_FORMAT(l.kes_tgl_planning, '%Y-%m-%d') AS TglPlanning,
+            DATE_FORMAT(l.kes_tgl_baru, '%Y-%m-%d') AS TglReschedule,
+            NULLIF(LEFT(TRIM(COALESCE(so.so_invdc, spkl.spk_invdc)), 3), '') AS AsalStoreKode,
+            g.gdg_nama AS AsalStoreNama
+     FROM kencanaprint.tpenjadwalan_ppic_kes_log l
+     INNER JOIN (
+       SELECT MAX(l2.kes_id) AS max_id
+       FROM kencanaprint.tpenjadwalan_ppic_kes_log l2
+       WHERE l2.kes_jenis IN ('RESCHEDULE', 'UBAH_RESCHEDULE')
+         AND l2.kes_header_asal IS NOT NULL
+         AND l2.kes_header_tujuan IS NOT NULL
+         AND l2.kes_header_asal <> l2.kes_header_tujuan
+       GROUP BY l2.kes_header_asal, l2.kes_so_nomor
+     ) latest ON latest.max_id = l.kes_id
+     INNER JOIN kencanaprint.tpenjadwalan_ppic_dtl d ON d.pjwd_id = l.kes_pjwd_id
+     INNER JOIN kencanaprint.tpenjadwalan_ppic_hdr ha ON ha.pjw_nomor = l.kes_header_asal
+     LEFT JOIN kencanaprint.tpenjadwalan_ppic_hdr ht ON ht.pjw_nomor = l.kes_header_tujuan
+     LEFT JOIN kencanaprint.tsalesorder so ON so.so_nomor = d.pjwd_so_nomor
+     LEFT JOIN kencanaprint.tspk spkso
+       ON so.so_nomor IS NOT NULL
+       AND spkso.spk_so_ref = CONVERT(d.pjwd_so_nomor USING latin1)
+     LEFT JOIN kencanaprint.tspk spkl
+       ON so.so_nomor IS NULL
+       AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
+     LEFT JOIN tgudang g
+       ON g.gdg_kode = NULLIF(LEFT(TRIM(COALESCE(so.so_invdc, spkl.spk_invdc)), 3), '')
+     WHERE ha.pjw_cab = ? AND ha.pjw_divisi = ?
+       AND l.kes_header_asal <> d.pjwd_pjw_nomor
+       AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
+       AND (IF(IFNULL(COALESCE(so.so_invdc, spkl.spk_invdc), '') <> '', 1, 0)) = ?
+       AND (
+         (so.so_nomor IS NOT NULL AND ${sqlCmoApproved("so", "so")})
+         OR (so.so_nomor IS NULL AND spkl.spk_nomor IS NOT NULL AND ${sqlCmoApproved("spkl", "spk")})
+       )${sqlPeriodeAsal}`,
+    [KAOSAN_CAB, KAOSAN_DIVISI, isRetail, ...paramPeriodeAsal],
+  );
+
   let soLama = [];
   let spkLama = [];
   if (denganLama) {
@@ -245,14 +320,48 @@ const ambilBaris = async ({
   // Satu SO satu SPK; buang duplikat bila ada SPK ganda pada satu baris detail
   const unik = new Map();
   for (const r of inHdr) if (!unik.has(r.PjwdId)) unik.set(r.PjwdId, r);
+
+  const unikResch = new Map();
+  for (const r of reschKeluar) {
+    const key = `${r.PjwdId}|${r.PjwNomor}`;
+    if (!unikResch.has(key)) unikResch.set(key, r);
+  }
+
   const rows = [
-    ...[...unik.values()].map((r) => ({ ...r, Lama: false })),
-    ...soLama.map((r) => ({ ...r, Lama: true })),
-    ...spkLama.map((r) => ({ ...r, Lama: true })),
+    ...[...unik.values()].map((r) => ({
+      ...r,
+      Lama: false,
+      IsRescheduleKeluar: false,
+      RowKey: `${r.PjwdId}|${r.PjwNomor}`,
+    })),
+    ...[...unikResch.values()].map((r) => ({
+      ...r,
+      Lama: false,
+      IsRescheduleKeluar: true,
+      RowKey: `RS|${r.PjwdId}|${r.PjwNomor}`,
+    })),
+    ...soLama.map((r) => ({
+      ...r,
+      Lama: true,
+      IsRescheduleKeluar: false,
+      RowKey: `LAMA|${r.Nomor}`,
+    })),
+    ...spkLama.map((r) => ({
+      ...r,
+      Lama: true,
+      IsRescheduleKeluar: false,
+      RowKey: `LAMA|${r.Nomor}`,
+    })),
   ];
 
   // 4) Qty Jadi: kumulatif STBJ gudang WH003 per SPK
-  const refs = [...new Set(rows.map((r) => r.SpkRef).filter(Boolean))];
+  const refs = [
+    ...new Set(
+      rows
+        .filter((r) => !r.IsRescheduleKeluar && r.SpkRef)
+        .map((r) => r.SpkRef),
+    ),
+  ];
   const stbj = {};
   if (refs.length) {
     const [stbjRows] = await pool.query(
@@ -268,7 +377,9 @@ const ambilBaris = async ({
   }
 
   // 5) Snapshot konseling (bila sudah ada) + jumlah catatan (ikut ambil r.Lama)
-  const nomorSemua = rows.map((r) => r.Nomor);
+  const nomorSemua = [
+    ...new Set(rows.filter((r) => !r.IsRescheduleKeluar).map((r) => r.Nomor)),
+  ];
   const konseling = {};
   if (nomorSemua.length) {
     const [kRows] = await pool.query(
@@ -290,7 +401,9 @@ const ambilBaris = async ({
   for (const r of rows) {
     const j = stbj[r.SpkRef];
     r.QtyPesan = Number(r.QtyPesan) || 0;
-    r.QtyJadi = Number(j?.jadi) || 0;
+    r.QtyJadi = r.IsRescheduleKeluar
+      ? Number(r.QtyJadiSnapshot) || 0
+      : Number(j?.jadi) || 0;
     r.SisaKurang = Math.max(r.QtyPesan - r.QtyJadi, 0);
     r.Rencana = Number(r.Rencana) || 0;
     r.QtyJadiAwal = Number(r.QtyJadiAwal) || 0;
@@ -302,8 +415,9 @@ const ambilBaris = async ({
       !r.Lama && r.Rencana > 0
         ? Math.round((r.QtySelesaiMinggu / r.Rencana) * 1000) / 10
         : 0;
-    r.Closed =
-      Number(r.SoClose) === 1 || Number(r.SpkClose) === 1 || !!r.TglClosedSpk;
+    r.Closed = r.IsRescheduleKeluar
+      ? false
+      : Number(r.SoClose) === 1 || Number(r.SpkClose) === 1 || !!r.TglClosedSpk;
     r.StatusProgres =
       r.QtyJadi <= 0
         ? "BELUM_MULAI"
@@ -312,6 +426,15 @@ const ambilBaris = async ({
           : "SEBAGIAN";
     delete r.SoClose;
     delete r.SpkClose;
+    delete r.QtyJadiSnapshot;
+
+    if (r.IsRescheduleKeluar) {
+      r.AlasanKonseling = null;
+      r.BisaAjukanClose = false;
+      r.Status = "DI_RESCHEDULE";
+      r.AdaKonseling = false;
+      continue;
+    }
 
     const alasanBypass =
       !r.Closed && r.QtyJadi < r.QtyPesan ? isBypassKonseling(r, hari) : null;
@@ -523,7 +646,9 @@ const getBrowse = async ({
       !r.Lama &&
       (r.Status === "BERJALAN" ||
         r.Status === "PERLU_RESCHEDULE" ||
-        (r.Status === "SELESAI" && !!r.TglPlanning && dalamPeriode(r))),
+        (((r.Status === "SELESAI" && !!r.TglPlanning) ||
+          r.Status === "DI_RESCHEDULE") &&
+          dalamPeriode(r))),
     SELESAI: (r) => r.Status === "SELESAI" && dalamPeriodeSelesai(r),
     SO_LAMA: (r) => r.Lama && r.Status === "SO_LAMA" && !r.Closed,
   };
@@ -550,7 +675,12 @@ const getBrowse = async ({
     // (termasuk yang sudah selesai/close) agar % minggu tidak turun saat SO rampung.
     const rekapMinggu = new Map();
     for (const r of rows) {
-      if (r.Lama || !r.PjwNomor || !r.TglPlanning) continue;
+      if (
+        r.Lama ||
+        !r.PjwNomor ||
+        (!r.TglPlanning && r.Status !== "DI_RESCHEDULE")
+      )
+        continue;
       const g = rekapMinggu.get(r.PjwNomor) || {
         totalRencana: 0,
         totalSelesaiMinggu: 0,
@@ -578,6 +708,7 @@ const getBrowse = async ({
           JumlahBerjalan: 0,
           JumlahPerluReschedule: 0,
           JumlahSelesai: 0,
+          JumlahDiReschedule: 0,
           TotalPesan: 0,
           TotalRencana: rekap.totalRencana,
           TotalQtyJadiAwal: rekap.totalQtyJadiAwal,
@@ -598,6 +729,7 @@ const getBrowse = async ({
       if (r.Status === "BERJALAN") g.JumlahBerjalan += 1;
       if (r.Status === "PERLU_RESCHEDULE") g.JumlahPerluReschedule += 1;
       if (r.Status === "SELESAI") g.JumlahSelesai += 1;
+      if (r.Status === "DI_RESCHEDULE") g.JumlahDiReschedule += 1;
       g.TotalPesan += r.QtyPesan;
       g.TotalQtyJadi += r.QtyJadi;
       g.TotalSisa += r.SisaKurang;
@@ -641,7 +773,7 @@ const getRekapPerWeek = async ({ startDate = null, endDate = null } = {}) => {
     });
     const perMinggu = new Map();
     for (const r of rows) {
-      if (r.Lama || !r.TglPlanning) continue; // hanya yang sudah diplanning
+      if (r.Lama || (!r.TglPlanning && r.Status !== "DI_RESCHEDULE")) continue;
       const rencana = Number(r.Rencana) || 0;
       const awal = Number(r.QtyJadiAwal) || 0;
       const selesai = Math.min(rencana, Math.max(r.QtyJadi - awal, 0));
