@@ -487,21 +487,31 @@ const getSoPrefill = async (phNomor) => {
     .map((r) => `${r.phs_size}=${r.phs_jumlah}`)
     .join(",");
 
+  // Daftar sales untuk pilihan manual di dialog (master kecil, ambil semua).
+  const [salesOptions] = await pool.query(
+    "SELECT sal_kode, sal_nama FROM kencanaprint.tsales ORDER BY sal_nama",
+  );
+
+  // Cocokkan nama SC ke Master Sales: sama persis (abaikan huruf besar/kecil
+  // dan spasi berlebih), lalu saling mengandung. Auto-pilih hanya bila
+  // kandidatnya TEPAT satu; kalau ragu, SC memilih manual.
+  const normalisasi = (s) =>
+    String(s || "")
+      .toUpperCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  const namaSc = normalisasi(ph.user_nama);
   let matchedSales = null;
-  if (ph.user_nama) {
-    const [exact] = await pool.query(
-      "SELECT sal_kode, sal_nama FROM kencanaprint.tsales WHERE sal_nama = ? LIMIT 1",
-      [ph.user_nama],
+  if (namaSc) {
+    const exact = salesOptions.filter(
+      (s) => normalisasi(s.sal_nama) === namaSc,
     );
-    if (exact.length > 0) {
-      matchedSales = exact[0];
-    } else {
-      const [like] = await pool.query(
-        "SELECT sal_kode, sal_nama FROM kencanaprint.tsales WHERE sal_nama LIKE ? LIMIT 1",
-        [`%${ph.user_nama}%`],
-      );
-      if (like.length > 0) matchedSales = like[0];
-    }
+    const mirip = salesOptions.filter((s) => {
+      const n = normalisasi(s.sal_nama);
+      return n && (n.includes(namaSc) || namaSc.includes(n));
+    });
+    if (exact.length === 1) matchedSales = exact[0];
+    else if (exact.length === 0 && mirip.length === 1) matchedSales = mirip[0];
   }
 
   const kepentinganOptions = ["STANDART", "URGENT", "TOP URGENT", "REGULER"];
@@ -526,6 +536,7 @@ const getSoPrefill = async (phNomor) => {
     custKaosanKode: ph.ph_kd_cus,
     custKaosanNama: ph.cus_nama,
     matchedSales,
+    salesOptions,
     kepentinganOptions,
     keteranganProduksi: ph.ph_keterangan_produksi || "",
     revisiTerbuka,
