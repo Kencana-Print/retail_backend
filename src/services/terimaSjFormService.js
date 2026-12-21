@@ -77,10 +77,15 @@ const buatReadyKpr = async (
   connection,
   { tjNomor, nomorSj, items, tanggal, user },
 ) => {
+  // SJ dari Packing List menyimpan nomor PL di sj_mt_nomor (bukan nomor Minta
+  // Barang), jadi telusuri PL -> pl_mt_nomor dulu. SJ langsung dari Minta
+  // Barang tetap dipakai apa adanya.
   const [soRows] = await connection.query(
     `SELECT s.so_nomor, s.so_tanggal, s.so_aktif, s.so_close, s.so_cab
        FROM tdc_sj_hdr h
-       JOIN tmintabarang_hdr m ON m.mt_nomor = h.sj_mt_nomor
+       LEFT JOIN tpacking_list_hdr pl ON pl.pl_nomor = h.sj_mt_nomor
+       JOIN tmintabarang_hdr m
+         ON m.mt_nomor = COALESCE(NULLIF(pl.pl_mt_nomor, ''), h.sj_mt_nomor)
        JOIN tso_hdr s ON s.so_nomor = m.mt_so
       WHERE h.sj_nomor = ? AND m.mt_so <> ''
       LIMIT 1`,
