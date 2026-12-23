@@ -1,4 +1,5 @@
 const pool = require("../config/database");
+const { getStatusBahanByRef } = require("./statusBahanMkbHelper");
 
 // ── Komitmen Kirim Kaosan (P04, divisi 3) — SALINAN READ ONLY dari MANKSI ──
 // Pool Retail memakai schema default `retail`: tabel retail ditulis TANPA prefix,
@@ -608,6 +609,125 @@ const tambahkanKolomDc = async (rows, hari) => {
   return pareto;
 };
 
+// Definisi CMO untuk beban kapasitas: sama dengan MANKSI (cukup nama user
+// di kolom {prefix}_cmo, tanpa syarat {prefix}_cmo_tanggal).
+const sqlCmoBeban = (alias, prefix) =>
+  `(NULLIF(TRIM(${alias}.${prefix}_cmo), '') IS NOT NULL)`;
+
+// Kapasitas minggu Kaosan dan beban gabungan Retail + DC. SALINAN dari MANKSI
+// (penjadwalanPpicService.hitungKapasitasKaosan). Beban = rencana x SMV
+// Kaosan: baris aktif yang sudah punya tanggal planning + baris yang di-reschedule
+// keluar (snapshot kes_rencana, beku). Gagal tidak boleh menggagalkan browse.
+const hitungKapasitasKaosan = async (periode) => {
+  const hasil = {};
+  if (!periode.length) return hasil;
+  try {
+    const [kapRows] = await pool.query(
+      `SELECT DATE_FORMAT(kap_tgl1, '%Y-%m-%d') AS TglAwal,
+              DATE_FORMAT(kap_tgl2, '%Y-%m-%d') AS TglAkhir,
+              ROUND(kap_hari * kap_jam * kap_operator * 60) AS KapasitasMenit
+       FROM kencanaprint.tkapasitas_mingguan
+       WHERE kap_cab = ? AND kap_divisi = ?
+       ORDER BY kap_tgl1 DESC`,
+      [KAOSAN_CAB, KAOSAN_DIVISI],
+    );
+    const cari = (tgl) =>
+      kapRows.find((k) => k.TglAwal <= tgl && tgl <= k.TglAkhir) || null;
+
+    const [smvRows] = await pool.query(
+      `SELECT smv_jo_kode AS jo, smv_menit AS menit
+       FROM kencanaprint.tsmv_jenisorder
+       WHERE smv_cab = ? AND smv_divisi = ?`,
+      [KAOSAN_CAB, KAOSAN_DIVISI],
+    );
+    const smv = {};
+    for (const r of smvRows) {
+      smv[String(r.jo).toUpperCase()] =
+        r.menit === null ? null : Number(r.menit);
+    }
+
+    const nomorList = periode.map((p) => p.nomor);
+    const [aktif] = await pool.query(
+      `SELECT d.pjwd_pjw_nomor AS nomor,
+              UPPER(COALESCE(so.so_jo_kode, spkl.spk_jo_kode)) AS jo,
+              SUM(d.pjwd_rencana) AS rencana
+       FROM kencanaprint.tpenjadwalan_ppic_dtl d
+       LEFT JOIN kencanaprint.tsalesorder so ON so.so_nomor = d.pjwd_so_nomor
+       LEFT JOIN kencanaprint.tspk spkl
+         ON so.so_nomor IS NULL
+         AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
+       WHERE d.pjwd_pjw_nomor IN (?)
+         AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
+         AND COALESCE(d.pjwd_tgl_planning, d.pjwd_tgl_kesepakatan) IS NOT NULL
+         AND (
+           (so.so_nomor IS NOT NULL AND ${sqlCmoBeban("so", "so")})
+           OR (so.so_nomor IS NULL AND spkl.spk_nomor IS NOT NULL AND ${sqlCmoBeban("spkl", "spk")})
+         )
+       GROUP BY d.pjwd_pjw_nomor, jo`,
+      [nomorList],
+    );
+    const [keluar] = await pool.query(
+      `SELECT l.kes_header_asal AS nomor,
+              UPPER(COALESCE(so.so_jo_kode, spkl.spk_jo_kode)) AS jo,
+              SUM(COALESCE(l.kes_rencana, 0)) AS rencana
+       FROM kencanaprint.tpenjadwalan_ppic_kes_log l
+       INNER JOIN (
+         SELECT MAX(l2.kes_id) AS max_id
+         FROM kencanaprint.tpenjadwalan_ppic_kes_log l2
+         WHERE l2.kes_jenis IN ('RESCHEDULE', 'UBAH_RESCHEDULE')
+           AND l2.kes_header_asal IS NOT NULL
+           AND l2.kes_header_tujuan IS NOT NULL
+           AND l2.kes_header_asal <> l2.kes_header_tujuan
+         GROUP BY l2.kes_header_asal, l2.kes_so_nomor
+       ) latest ON latest.max_id = l.kes_id
+       INNER JOIN kencanaprint.tpenjadwalan_ppic_dtl d ON d.pjwd_id = l.kes_pjwd_id
+       LEFT JOIN kencanaprint.tsalesorder so ON so.so_nomor = d.pjwd_so_nomor
+       LEFT JOIN kencanaprint.tspk spkl
+         ON so.so_nomor IS NULL
+         AND spkl.spk_nomor = CONVERT(d.pjwd_so_nomor USING latin1)
+       WHERE l.kes_header_asal IN (?)
+         AND l.kes_header_asal <> d.pjwd_pjw_nomor
+         AND d.pjwd_tipe <> 'MAP' AND d.pjwd_so_nomor IS NOT NULL
+         AND (
+           (so.so_nomor IS NOT NULL AND ${sqlCmoBeban("so", "so")})
+           OR (so.so_nomor IS NULL AND spkl.spk_nomor IS NOT NULL AND ${sqlCmoBeban("spkl", "spk")})
+         )
+       GROUP BY l.kes_header_asal, jo`,
+      [nomorList],
+    );
+
+    const beban = {};
+    for (const n of nomorList) beban[n] = { menit: 0, tanpaSmv: 0 };
+    for (const r of [...aktif, ...keluar]) {
+      if (!beban[r.nomor]) continue;
+      const pcs = Number(r.rencana) || 0;
+      const menit = r.jo ? smv[r.jo] : null;
+      if (menit === null || menit === undefined) beban[r.nomor].tanpaSmv += pcs;
+      else beban[r.nomor].menit += pcs * menit;
+    }
+
+    for (const p of periode) {
+      const k = cari(p.tgl1);
+      const kapasitas = k ? Number(k.KapasitasMenit) : 0;
+      const b = beban[p.nomor];
+      // SMV kosong semua -> persen tidak bermakna (bukan 0%)
+      const adaSmv = b.menit > 0 || b.tanpaSmv === 0;
+      hasil[p.nomor] = {
+        kapasitasMenit: kapasitas > 0 ? kapasitas : null,
+        bebanMenit: Math.round(b.menit * 100) / 100,
+        persen:
+          kapasitas > 0 && adaSmv
+            ? Math.round((b.menit / kapasitas) * 1000) / 10
+            : null,
+        tanpaSmvPcs: b.tanpaSmv,
+      };
+    }
+  } catch (e) {
+    console.error("Kapasitas Komitmen Kirim Kaosan gagal:", e.message);
+  }
+  return hasil;
+};
+
 // Browse Komitmen Kirim Kaosan (read only, tanpa Aksi)
 const getBrowse = async ({
   tab = "DC",
@@ -742,6 +862,38 @@ const getBrowse = async ({
     const l = Number(limit);
     groups = p > 0 && l > 0 ? semuaGroup.slice((p - 1) * l, p * l) : semuaGroup;
     hasil = groups.flatMap((g) => g.Items);
+
+    // Kapasitas per minggu (gabungan Retail + DC); hanya grup yang dikembalikan
+    const kap = await hitungKapasitasKaosan(
+      groups.map((g) => ({ nomor: g.PjwNomor, tgl1: g.PjwTgl1 })),
+    );
+    for (const g of groups) {
+      const k = kap[g.PjwNomor];
+      g.KapasitasMenit = k?.kapasitasMenit ?? null;
+      g.BebanMenit = k?.bebanMenit ?? null;
+      g.KapasitasPersen = k?.persen ?? null;
+      g.KapasitasTanpaSmv = k?.tanpaSmvPcs ?? 0;
+    }
+  }
+
+  // Status Bahan (Realisasi > Permintaan > MKB), sama dengan MANKSI. Hanya
+  // baris yang dikembalikan; baris DI_RESCHEDULE (snapshot) dikosongkan.
+  try {
+    const refs = [
+      ...new Set(
+        hasil
+          .filter((r) => !r.IsRescheduleKeluar && r.Nomor)
+          .map((r) => r.Nomor),
+      ),
+    ];
+    const sb = await getStatusBahanByRef(refs);
+    for (const r of hasil) {
+      const x = r.IsRescheduleKeluar ? null : sb[r.Nomor];
+      r.StatusBahan = x?.StatusBahan || "";
+      r.EstimasiKedatangan = x?.EstimasiKedatangan || "";
+    }
+  } catch (e) {
+    console.error("Status Bahan Komitmen Kirim Kaosan gagal:", e.message);
   }
 
   const pareto = tabUp === "DC" ? await tambahkanKolomDc(hasil, hari) : [];
