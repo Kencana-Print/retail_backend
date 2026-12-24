@@ -640,6 +640,13 @@ const deriveLenganCombo = (additionalCostItems = [], jenisKaosNama = "") => {
   if (!matchedFromAdditional) {
     const fromJenisKaos = deriveBaseLenganFromJenisKaos(jenisKaosNama);
     if (fromJenisKaos) baseLengan = fromJenisKaos;
+  } else if (
+    baseLengan.startsWith("PANJANG") &&
+    (jenisKaosNama || "").toUpperCase().includes("TUNIK")
+  ) {
+    // Harga Tambahan menentukan panjang lengan, tapi Jenis Kaos tunik tetap
+    // harus terbawa: PANJANG 3/4 / 7/8 / polos + TUNIK (sesuai master tlengan)
+    baseLengan = `${baseLengan} TUNIK`;
   }
 
   const suffixes = [];
