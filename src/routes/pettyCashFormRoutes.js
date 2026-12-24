@@ -20,9 +20,9 @@ router.get(
   pettyCashFormController.lookupInvoice,
 );
 router.get(
-  "/lookup/mutasi-kirim",
+  "/lookup/mutasi-terima",
   verifyToken,
-  pettyCashFormController.lookupMutasiKirim,
+  pettyCashFormController.lookupMutasiTerima,
 );
 router.get(
   "/klaim-detail/:pck_nomor",

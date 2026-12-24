@@ -108,7 +108,11 @@ const validateReferensiPengiriman = async (conn, details, cabang) => {
     if (item.refJenis === "INVOICE") {
       sql =
         "SELECT 1 FROM tinv_hdr WHERE inv_nomor = ? AND inv_cab = ? AND inv_sts_pro <> 2 LIMIT 1";
+    } else if (item.refJenis === "MUTASI_TERIMA") {
+      sql =
+        "SELECT 1 FROM tmst_hdr WHERE mst_nomor = ? AND mst_cab = ? LIMIT 1";
     } else if (item.refJenis === "MUTASI_KIRIM") {
+      // Legacy: dokumen lama yang sudah mereferensikan mutasi kirim tetap bisa disimpan ulang
       sql =
         "SELECT 1 FROM tmsk_hdr WHERE msk_nomor = ? AND msk_cab = ? LIMIT 1";
     } else {
@@ -512,14 +516,16 @@ const lookupInvoice = async (cabang) => {
   return rows;
 };
 
-const lookupMutasiKirim = async (cabang) => {
+const lookupMutasiTerima = async (cabang) => {
   const [rows] = await pool.query(
-    `SELECT h.msk_nomor AS nomor, h.msk_tanggal AS tanggal, h.msk_kecab AS storeTujuan,
-            g.gdg_nama AS namaStoreTujuan, h.msk_ket AS keterangan
-     FROM tmsk_hdr h
-     LEFT JOIN tgudang g ON g.gdg_kode = h.msk_kecab
-     WHERE h.msk_cab = ?
-     ORDER BY h.msk_tanggal DESC, h.msk_nomor DESC
+    `SELECT t.mst_nomor AS nomor, t.mst_tanggal AS tanggal,
+            h.msk_nomor AS nomorKirim, h.msk_cab AS storeAsal,
+            g.gdg_nama AS namaStoreAsal, h.msk_ket AS keterangan
+     FROM tmst_hdr t
+     INNER JOIN tmsk_hdr h ON h.msk_noterima = t.mst_nomor
+     LEFT JOIN tgudang g ON g.gdg_kode = h.msk_cab
+     WHERE t.mst_cab = ?
+     ORDER BY t.mst_tanggal DESC, t.mst_nomor DESC
      LIMIT 500`,
     [cabang],
   );
@@ -535,5 +541,5 @@ module.exports = {
   getCurrentSaldo,
   assertAksesDokumen,
   lookupInvoice,
-  lookupMutasiKirim,
+  lookupMutasiTerima,
 };

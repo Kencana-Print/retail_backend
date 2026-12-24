@@ -46,11 +46,9 @@ const getDetail = async (req, res) => {
 const approve = async (req, res) => {
   try {
     if (!isPusat(req.user)) {
-      return res
-        .status(403)
-        .json({
-          message: "Approve klaim hanya bisa dilakukan oleh pusat (KDC).",
-        });
+      return res.status(403).json({
+        message: "Approve klaim hanya bisa dilakukan oleh pusat (KDC).",
+      });
     }
     const result = await pettyCashFormService.approveClaim(
       req.params.nomor,
@@ -65,11 +63,9 @@ const approve = async (req, res) => {
 const reject = async (req, res) => {
   try {
     if (!isPusat(req.user)) {
-      return res
-        .status(403)
-        .json({
-          message: "Reject klaim hanya bisa dilakukan oleh pusat (KDC).",
-        });
+      return res.status(403).json({
+        message: "Reject klaim hanya bisa dilakukan oleh pusat (KDC).",
+      });
     }
     const { alasan } = req.body;
     if (!alasan)
@@ -120,11 +116,11 @@ const lookupInvoice = async (req, res) => {
   }
 };
 
-const lookupMutasiKirim = async (req, res) => {
+const lookupMutasiTerima = async (req, res) => {
   try {
-    res.json(await pettyCashFormService.lookupMutasiKirim(req.user.cabang));
+    res.json(await pettyCashFormService.lookupMutasiTerima(req.user.cabang));
   } catch (error) {
-    console.error("Error lookupMutasiKirim Petty Cash:", error);
+    console.error("Error lookupMutasiTerima Petty Cash:", error);
     sendError(res, error, 500);
   }
 };
@@ -138,5 +134,5 @@ module.exports = {
   getPrintData,
   getSaldoStore,
   lookupInvoice,
-  lookupMutasiKirim,
+  lookupMutasiTerima,
 };
